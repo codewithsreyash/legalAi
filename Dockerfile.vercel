@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+# Container image entrypoint for Vercel Functions (OCI runtime).
+
+FROM python:3.12-slim AS base
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    FASTEMBED_CACHE_PATH=/opt/models \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    OMP_NUM_THREADS=1 \
+    TOKENIZERS_PARALLELISM=false
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Pre-bake the 90 MB ONNX MiniLM embedding model so cold starts do not hit Hugging Face.
+RUN python -c "from fastembed import TextEmbedding; TextEmbedding('sentence-transformers/all-MiniLM-L6-v2')" \
+ && find /opt/models -name '*.onnx' -size +1k | head -1
+
+COPY app ./app
+COPY data/index ./data/index
+
+# Fail fast if the prebuilt search index is missing.
+RUN python -c "\
+import json,pathlib;\
+m=json.loads(pathlib.Path('data/index/manifest.json').read_text());\
+assert m['n_chunks']>0, 'index manifest reports no chunks';\
+print('index baked in:', m['n_chunks'], 'chunks')"
+
+ENV PORT=80
+EXPOSE 80
+
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-80} --workers 1 --timeout-keep-alive 65"]
